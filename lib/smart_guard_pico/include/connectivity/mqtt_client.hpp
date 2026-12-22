@@ -1,11 +1,19 @@
-// smartguard_mqtt_client.cpp
-// Refactored into OOP by encapsulating lwIP MQTT client and callbacks
-// Compatible with Raspberry Pi Pico W (CYW43) + lwIP MQTT
+#pragma once
+// MQTT client for the Raspberry Pi Pico 2 W (CYW43 + lwIP MQTT), encapsulating the lwIP client and its callbacks.
+//
+// Topics used with the HMI (see hmi/smart-guard/README.md):
+//   /data    QoS 0  every PacketData (50 Hz stream), losing one only drops a point of the plots
+//   /events  QoS 2  the same packet, only when free_fall or fall_detected changes (never lost)
+//   /online  QoS 2, retained: "1" while connected, "0" as last will
 
 #include "connectivity/send.hpp"
+#include "connectivity/critical_events.hpp"
 #include <data.hpp>
 
-#define MQTT_OUTPUT_RINGBUF_SIZE 300
+#include <array>
+#include <cstdint>
+#include <string>
+#include <string_view>
 
 #include "lwip/apps/mqtt.h"
 
@@ -51,23 +59,49 @@
 #define MQTT_WILL_MSG   "0"
 #define MQTT_WILL_QOS   2
 
-// Our data topic base
-#define MQTT_BASE_TOPIC "/smartguard"
-#define MQTT_DATA_TOPIC "/data"
+// Topics read by the HMI
+#define MQTT_DATA_TOPIC  "/data"
+#define MQTT_DATA_QOS    0
+#define MQTT_EVENT_TOPIC "/events"
+#define MQTT_EVENT_QOS   2
 
-class MqttClient final : Send<PingData>, Send<PacketData>
+#define MQTT_INCOMING_BUFFER_SIZE 300
+
+class MqttClient final : public Send<PingData>, public Send<PacketData>
 {
 private:
+    // Time between two connection attempts to the broker
+    static constexpr std::uint32_t RECONNECT_INTERVAL_MS {3000};
+    // Critical events waiting to be published (with QoS 2) while the broker is unreachable
+    static constexpr std::size_t EVENT_QUEUE_LENGTH {16};
+    static constexpr std::size_t EVENT_PAYLOAD_LEN {512};
+
     mqtt_client_t* _client;
     mqtt_connect_client_info_t _info;
     ip_addr_t _server_addr;
-    bool _connect_done;
+    volatile bool _connect_done;
+    volatile bool _connected;
+    volatile bool _connecting;
     bool _stop_client;
+    bool _has_server_addr;
+    std::uint32_t _last_attempt_ms;
 
     std::array<char, 64> _client_id;
     std::array<char, MQTT_TOPIC_LEN> _will_topic;
     std::array<char, MQTT_TOPIC_LEN> _topic;
-    std::array<char, MQTT_OUTPUT_RINGBUF_SIZE> _data;
+    std::array<char, MQTT_INCOMING_BUFFER_SIZE> _data;
+
+    // Detects the packets to publish on the event topic
+    CriticalEvents _critical_events;
+    // Ring buffer of event payloads not yet accepted by lwIP
+    std::array<std::array<char, EVENT_PAYLOAD_LEN>, EVENT_QUEUE_LENGTH> _event_queue;
+    std::size_t _event_head;
+    std::size_t _event_count;
+
+    // Statistics
+    std::uint32_t _data_sent;
+    std::uint32_t _data_dropped;
+    std::uint32_t _events_sent;
 
 public:
     MqttClient(void);
@@ -81,6 +115,12 @@ public:
     // otherwise it waits and the "start_client" is called in the callback
     bool resolveAndConnect(const char* hostname);
 
+    /**
+    * Keeps the connection alive: reconnects to the broker after a disconnection (every few seconds),
+    * and publishes the queued critical events. Call it from the main loop once the network is up.
+    */
+    void poll(void);
+
     // publishes a message to a specific topic, it checks if the client is still connected,
     // than handles topic and payload to be added to the "mqtt_publish" function
     bool publish(std::string_view topic,
@@ -90,10 +130,11 @@ public:
                  bool treat_as_basic_topic);
 
     /**
-    * Publishes PacketData as JSON to the channel "/data"
+    * Publishes PacketData as JSON to "/data" (QoS 0), and also to "/events" (QoS 2) when free_fall or
+    * fall_detected changed. Events are queued while the broker is unreachable.
     *
     * @param packet Packet data used by FallDetector
-    * @returns True if successful
+    * @returns True if the stream packet was handed to lwIP
     */
     virtual bool send(PacketData packet) override;
     
@@ -113,7 +154,13 @@ public:
 
     
     bool waitUntilConnected(uint32_t timeout_ms) const;
+    bool isConnected(void) const;
     void stop();
+
+    std::uint32_t dataSent(void) const { return this->_data_sent; }
+    std::uint32_t dataDropped(void) const { return this->_data_dropped; }
+    std::uint32_t eventsSent(void) const { return this->_events_sent; }
+    std::size_t eventsPending(void) const { return this->_event_count; }
 
 private:
     /**
@@ -167,6 +214,9 @@ private:
     void handle_incoming_data(const u8_t* data, u16_t len);
 
     void start_client();
+
+    void queue_event(const std::string& payload);
+    void flush_events(void);
 
     void build_full_topic(std::string_view name,
                           std::array<char, MQTT_TOPIC_LEN>& out) const;

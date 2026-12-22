@@ -19,15 +19,15 @@
 #endif
 #define MEM_ALIGNMENT               4
 #define MEM_SIZE                    64000
-#define MEMP_NUM_TCP_SEG            16
+#define MEMP_NUM_TCP_SEG            64
 #define MEMP_NUM_ARP_QUEUE          10
-#define PBUF_POOL_SIZE              16
+#define PBUF_POOL_SIZE              24
 #define LWIP_ARP                    1
 #define LWIP_ETHERNET               1
 #define LWIP_ICMP                   1
 #define LWIP_RAW                    1
 #define TCP_WND         (4 * TCP_MSS)     // ~5840 bytes
-#define TCP_SND_BUF     (4 * TCP_MSS)     // ~5840 bytes
+#define TCP_SND_BUF     (8 * TCP_MSS)     // ~11680 bytes, rides out Wi-Fi stalls
 #define TCP_MSS                     1460
 #define TCP_SND_QUEUELEN            ((4 * (TCP_SND_BUF) + (TCP_MSS - 1)) / (TCP_MSS))
 #define LWIP_NETIF_STATUS_CALLBACK  1
@@ -90,6 +90,10 @@
 #define ALTCP_MBEDTLS_DEBUG         LWIP_DBG_OFF
 #define MQTT_DEBUG                  LWIP_DBG_OFF
 #define ALTCP_MBEDTLS_MEM_DEBUG     LWIP_DBG_OFF
+
+#define MQTT_OUTPUT_RINGBUF_SIZE    16384
+#define MQTT_REQ_MAX_IN_FLIGHT      64
+#define MQTT_VAR_HEADER_BUFFER_LEN  256
 
 //#define LWIP_ALTCP               1
 //#define LWIP_ALTCP_TLS           1

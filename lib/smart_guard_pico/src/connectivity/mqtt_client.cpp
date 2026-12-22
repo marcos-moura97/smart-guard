@@ -2,14 +2,59 @@
 #include "data.hpp"
 #include <lwip/apps/mqtt.h>
 #include <lwip/dns.h>
+#include <lwip/netif.h>
 #include <pico/cyw43_arch.h>
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <pico/unique_id.h>
+#include <tuple>
+
+namespace
+{
+    std::uint32_t now_ms(void)
+    {
+        return to_ms_since_boot(get_absolute_time());
+    }
+
+    const char* connection_status_name(mqtt_connection_status_t status)
+    {
+        switch(status)
+        {
+            case MQTT_CONNECT_ACCEPTED:                 return "accepted";
+            case MQTT_CONNECT_REFUSED_PROTOCOL_VERSION: return "refused: protocol version";
+            case MQTT_CONNECT_REFUSED_IDENTIFIER:       return "refused: client identifier";
+            case MQTT_CONNECT_REFUSED_SERVER:           return "refused: server unavailable";
+            case MQTT_CONNECT_REFUSED_USERNAME_PASS:    return "refused: bad username or password";
+            case MQTT_CONNECT_REFUSED_NOT_AUTHORIZED_:  return "refused: not authorized";
+            case MQTT_CONNECT_DISCONNECTED:             return "disconnected";
+            case MQTT_CONNECT_TIMEOUT:                  return "timeout";
+            default:                                    return "unknown";
+        }
+    }
+}
 
 MqttClient::MqttClient(void):
     _client(nullptr),
+    _info{},
+    _server_addr{},
     _connect_done(false),
-    _stop_client(false)
+    _connected(false),
+    _connecting(false),
+    _stop_client(false),
+    _has_server_addr(false),
+    _last_attempt_ms(0),
+    _client_id{},
+    _will_topic{},
+    _topic{},
+    _data{},
+    _critical_events(),
+    _event_queue{},
+    _event_head(0),
+    _event_count(0),
+    _data_sent(0),
+    _data_dropped(0),
+    _events_sent(0)
 {
     // Build a unique client_id from Pico's unique ID
     pico_unique_board_id_t bid;
@@ -31,7 +76,7 @@ MqttClient::MqttClient(void):
     this->build_full_topic(MQTT_WILL_TOPIC, this->_will_topic);
     this->_info.will_topic   = this->_will_topic.data();
     this->_info.will_msg     = MQTT_WILL_MSG;
-    this->_info.will_msg_len = strlen(MQTT_WILL_MSG);
+    this->_info.will_msg_len = static_cast<u8_t>(std::strlen(MQTT_WILL_MSG));
     this->_info.will_qos     = MQTT_WILL_QOS;
     this->_info.will_retain  = 1;
 }
@@ -41,14 +86,23 @@ MqttClient::~MqttClient() {
 }
 
 void MqttClient::setAuth(const char* user, const char* pass) {
-    this->_info.client_user = user;
-    this->_info.client_pass = pass;
+    // An empty user name means anonymous
+    this->_info.client_user = (user && user[0] != '\0') ? user : nullptr;
+    this->_info.client_pass = (pass && pass[0] != '\0') ? pass : nullptr;
 }
 
 bool MqttClient::resolveAndConnect(const char* hostname) {
-    
-    std::printf("[DEBUG] DNS server: %s\n", ipaddr_ntoa(dns_getserver(0)));
-    std::printf("Resolving MQTT server '%s'...\n", hostname);
+    this->_stop_client = false;
+
+    // An IP address needs no DNS lookup
+    if(ipaddr_aton(hostname, &this->_server_addr))
+    {
+        this->_has_server_addr = true;
+        this->start_client();
+        return true;
+    }
+
+    std::printf("MQTT: resolving '%s' (DNS server %s)...\n", hostname, ipaddr_ntoa(dns_getserver(0)));
     
     cyw43_arch_lwip_begin();
     err_t err = dns_gethostbyname(hostname,
@@ -60,6 +114,7 @@ bool MqttClient::resolveAndConnect(const char* hostname) {
     if(err == ERR_OK)
     {
         // IP available immediately
+        this->_has_server_addr = true;
         this->start_client();
         return true;
     }
@@ -68,18 +123,26 @@ bool MqttClient::resolveAndConnect(const char* hostname) {
         // Will complete in s_dns_found
         return true;
     }
-    else
+    std::printf("MQTT: dns_gethostbyname failed: %d\n", err);
+    return false;
+}
+
+void MqttClient::poll(void)
+{
+    if(this->_stop_client || !this->_has_server_addr)
     {
-        std::printf("dns_gethostbyname failed: %d\n", err);
-        return false;
+        return;
     }
 
-    // Asyncronously waits for `handle_dns_found` to be called
-    // and server address to be fetched successfully
-    while(this->_server_addr.addr == 0)
+    if(this->_connected)
     {
-        cyw43_arch_poll();
-        sleep_ms(1);
+        this->flush_events();
+        return;
+    }
+
+    if(!this->_connecting && now_ms() - this->_last_attempt_ms >= RECONNECT_INTERVAL_MS)
+    {
+        this->start_client();
     }
 }
 
@@ -107,19 +170,20 @@ bool MqttClient::publish(std::string_view topic,
         return false;
     }
 
-    std::array<char, MQTT_TOPIC_LEN> full_topic;
-    const char* topic_ptr = topic.data();
-
+    // `treat_as_basic_topic`: prefix the device id when MQTT_UNIQUE_TOPIC is enabled. Either way the topic is
+    // copied, since mqtt_publish needs a null-terminated string.
+    std::array<char, MQTT_TOPIC_LEN> full_topic {};
     if (treat_as_basic_topic) {
         this->build_full_topic(topic, full_topic);
-        topic_ptr = full_topic.data();
+    } else {
+        std::snprintf(full_topic.data(), full_topic.size(), "%.*s", static_cast<int>(topic.size()), topic.data());
     }
 
     cyw43_arch_lwip_begin();
     err_t err = mqtt_publish(this->_client,
-                             topic_ptr,
+                             full_topic.data(),
                              payload.data(),
-                             payload.size(),
+                             static_cast<u16_t>(payload.size()),
                              qos,
                              retain,
                              &MqttClient::s_pub_request_cb,
@@ -127,23 +191,78 @@ bool MqttClient::publish(std::string_view topic,
     cyw43_arch_lwip_end();
 
     if (err != ERR_OK) {
-        std::printf("mqtt_publish failed: %d\n", err);
+        // ERR_MEM: output buffer full (the link is slower than the stream), the packet is dropped
+        if(err != ERR_MEM)
+        {
+            std::printf("mqtt_publish failed: %d\n", err);
+        }
         return false;
     }
 
     return true;
 }
+
 bool MqttClient::send(PacketData packet)
 {
-    std::string json {packet.format_json()};
+    const std::string json {packet.format_json()};
 
-    return this->publish(
+    // A change of a critical flag must reach the HMI even if stream packets are lost
+    if(this->_critical_events.changed(packet))
+    {
+        this->queue_event(json);
+    }
+
+    const bool ok {this->publish(
         MQTT_DATA_TOPIC,
-        json.c_str(),
-        0,
+        json,
+        MQTT_DATA_QOS,
         MQTT_PUBLISH_RETAIN,
         true
-    );
+    )};
+    if(ok)
+    {
+        ++this->_data_sent;
+    }
+    else
+    {
+        ++this->_data_dropped;
+    }
+
+    this->flush_events();
+    return ok;
+}
+
+void MqttClient::queue_event(const std::string& payload)
+{
+    if(this->_event_count == EVENT_QUEUE_LENGTH)
+    {
+        // Full: drop the oldest event, the newest state matters most
+        this->_event_head = (this->_event_head + 1) % EVENT_QUEUE_LENGTH;
+        --this->_event_count;
+    }
+    const std::size_t index {(this->_event_head + this->_event_count) % EVENT_QUEUE_LENGTH};
+    std::array<char, EVENT_PAYLOAD_LEN>& slot {this->_event_queue[index]};
+    const std::size_t length {std::min(payload.size(), slot.size() - 1)};
+    std::memcpy(slot.data(), payload.data(), length);
+    slot[length] = '\0';
+    ++this->_event_count;
+}
+
+void MqttClient::flush_events(void)
+{
+    while(this->_event_count > 0)
+    {
+        const char* payload {this->_event_queue[this->_event_head].data()};
+        if(!this->publish(MQTT_EVENT_TOPIC, payload, MQTT_EVENT_QOS, 0, true))
+        {
+            // Not connected or lwIP busy: retried on the next call
+            return;
+        }
+        ++this->_events_sent;
+        std::printf("MQTT: event published on %s (QoS %d)\n", MQTT_EVENT_TOPIC, MQTT_EVENT_QOS);
+        this->_event_head = (this->_event_head + 1) % EVENT_QUEUE_LENGTH;
+        --this->_event_count;
+    }
 }
 
 bool MqttClient::subscribe(std::string_view name, u8_t qos)
@@ -192,12 +311,25 @@ bool MqttClient::waitUntilConnected(uint32_t timeout_ms) const
     return true;
 }
 
+bool MqttClient::isConnected(void) const
+{
+    return this->_connected;
+}
+
 void MqttClient::stop()
 {
     if(this->_client)
     {
+        cyw43_arch_lwip_begin();
+        if(mqtt_client_is_connected(this->_client))
+        {
+            mqtt_disconnect(this->_client);
+        }
+        cyw43_arch_lwip_end();
         this->_client = nullptr;
     }
+    this->_connected = false;
+    this->_connecting = false;
     this->_stop_client = true;
 }
 
@@ -205,7 +337,7 @@ void MqttClient::s_pub_request_cb(void* arg, err_t err)
 {
     std::ignore = arg;
 
-    if(err != ERR_OK)
+    if(err != ERR_OK && err != ERR_TIMEOUT)
     {
         std::printf("pub_request_cb failed %d\n", err);
     }
@@ -223,21 +355,25 @@ void MqttClient::s_sub_request_cb(void* arg, err_t err)
 
 void MqttClient::s_dns_found(const char* hostname, const ip_addr_t* ipaddr, void* arg)
 {
+    std::ignore = hostname;
     auto* self = static_cast<MqttClient*>(arg);
     self->handle_dns_found(ipaddr);
 }
 
 void MqttClient::s_connection_cb(mqtt_client_t* client, void* arg, mqtt_connection_status_t status) {
+    std::ignore = client;
     auto* self = static_cast<MqttClient*>(arg);
     self->handle_connection_status(status);
 }
 
 void MqttClient::s_incoming_publish_cb(void* arg, const char* topic, u32_t tot_len) {
+    std::ignore = tot_len;
     auto* self = static_cast<MqttClient*>(arg);
     self->handle_incoming_publish(topic);
 }
 
 void MqttClient::s_incoming_data_cb(void* arg, const u8_t* data, u16_t len, u8_t flags) {
+    std::ignore = flags;
     auto* self = static_cast<MqttClient*>(arg);
     self->handle_incoming_data(data, len);
 }
@@ -246,47 +382,48 @@ void MqttClient::handle_dns_found(const ip_addr_t* ipaddr)
 {
     if(!ipaddr)
     {
-        std::printf("dns request failed");
+        std::printf("MQTT: DNS request failed\n");
         return;
     }
 
     this->_server_addr = *ipaddr;
+    this->_has_server_addr = true;
     this->start_client();
 }
 
 void MqttClient::handle_connection_status(mqtt_connection_status_t status)
 {
-    switch(status)
+    // Runs in the lwIP context (lock already held)
+    this->_connecting = false;
+    if(status == MQTT_CONNECT_ACCEPTED)
     {
-        case MQTT_CONNECT_ACCEPTED:
-        {
-            this->_connect_done = true;
+        this->_connect_done = true;
+        this->_connected = true;
 
-            if (this->_info.will_topic) {
-                cyw43_arch_lwip_begin();
-                mqtt_publish(this->_client,
-                                this->_info.will_topic,
-                                "1", 1, MQTT_WILL_QOS, /*retain=*/1,
-                                &MqttClient::s_pub_request_cb, this);
-                cyw43_arch_lwip_end();
-            }
-            std::printf("MQTT connected\n");
-            break;
+        // Announce that the device is online (the broker publishes the will "0" if the device disappears)
+        if (this->_info.will_topic) {
+            mqtt_publish(this->_client,
+                            this->_info.will_topic,
+                            "1", 1, MQTT_WILL_QOS, /*retain=*/1,
+                            &MqttClient::s_pub_request_cb, this);
         }
-        case MQTT_CONNECT_DISCONNECTED:
-        {
-            if(!this->_connect_done)
-            {
-                std::printf("Failed to connect to mqtt server\n");
-            }
-            break;
-        }
-        default:
-        {
-            std::printf("Unexpected MQTT status with flat %d\n", status);
-            break;
-        }
+        // The HMI must learn the current state of the critical flags again
+        this->_critical_events.reset();
+        std::printf("MQTT: connected to %s as %s\n", ipaddr_ntoa(&this->_server_addr), this->_client_id.data());
+        return;
     }
+
+    if(this->_connected)
+    {
+        std::printf("MQTT: connection lost (%s), reconnecting...\n", connection_status_name(status));
+    }
+    else
+    {
+        std::printf("MQTT: could not connect to %s:%d (%s), retrying in %lu s\n",
+            ipaddr_ntoa(&this->_server_addr), MQTT_PORT_, connection_status_name(status),
+            static_cast<unsigned long>(RECONNECT_INTERVAL_MS / 1000));
+    }
+    this->_connected = false;
 }
 
 void MqttClient::handle_incoming_publish(const char* topic)
@@ -325,8 +462,8 @@ void MqttClient::handle_incoming_data(const u8_t* data, u16_t len)
         std::snprintf(
             buf,
             sizeof(buf),
-            "%u",
-            to_ms_since_boot(get_absolute_time()) / 1000
+            "%lu",
+            static_cast<unsigned long>(to_ms_since_boot(get_absolute_time()) / 1000)
         );
 
         this->publish(
@@ -343,28 +480,34 @@ void MqttClient::start_client()
 {
 #if LWIP_ALTCP && LWIP_ALTCP_TLS
     const int port = MQTT_TLS_PORT;
-    std::printf("Using TLS\n");
 #else
     const int port = MQTT_PORT_;
-    std::printf("Warning: Not using TLS\n");
 #endif
+    this->_last_attempt_ms = now_ms();
+
     cyw43_arch_lwip_begin();
-    this->_client = mqtt_client_new();
+    if(!this->_client)
+    {
+        this->_client = mqtt_client_new();
+    }
     cyw43_arch_lwip_end();
     
     if(!this->_client)
     {
         std::printf("MQTT client instance creation error\n");
+        return;
     }
 
-    std::printf("IP address of this device %s\n", ipaddr_ntoa(&(netif_list->ip_addr)));
-    std::printf("Connecting to mqtt server at %s\n", ipaddr_ntoa(&this->_server_addr));
+    // ipaddr_ntoa uses a static buffer, so one address per printf
+    std::printf("MQTT: connecting to %s:%d", ipaddr_ntoa(&this->_server_addr), port);
+    std::printf(" from %s...\n", netif_default ? ipaddr_ntoa(&netif_default->ip_addr) : "?");
 
+    this->_connecting = true;
     cyw43_arch_lwip_begin();
     err_t err = mqtt_client_connect(
         this->_client,
         &this->_server_addr,
-        port,
+        static_cast<u16_t>(port),
         &MqttClient::s_connection_cb,
         this,
         &this->_info
@@ -372,21 +515,24 @@ void MqttClient::start_client()
                                     
     if(err != ERR_OK)
     {
-        std::printf("MQTT broker connection error with status %d\n", err);
+        this->_connecting = false;
+        std::printf("MQTT: broker connection error %d\n", err);
     }
-
-#if LWIP_ALTCP && LWIP_ALTCP_TLS
-    if(this->_client && this->_client->conn)
+    else
     {
-        mbedtls_ssl_set_hostname(altcp_tls_context(this->_client->conn), MQTT_SERVER);
-    }
+#if LWIP_ALTCP && LWIP_ALTCP_TLS
+        if(this->_client->conn)
+        {
+            mbedtls_ssl_set_hostname(altcp_tls_context(this->_client->conn), MQTT_SERVER);
+        }
 #endif
-
-    mqtt_set_inpub_callback(
-        this->_client,
-        &MqttClient::s_incoming_publish_cb,
-        &MqttClient::s_incoming_data_cb,
-        this);
+        // mqtt_client_connect clears the callbacks, so they are set after every connection attempt
+        mqtt_set_inpub_callback(
+            this->_client,
+            &MqttClient::s_incoming_publish_cb,
+            &MqttClient::s_incoming_data_cb,
+            this);
+    }
     cyw43_arch_lwip_end();
 }
 
@@ -397,7 +543,7 @@ void MqttClient::build_full_topic(std::string_view name,
     std::snprintf(out.data(),
                   out.size(),
                   "/%s%.*s",
-                  client_id_.data(),
+                  this->_client_id.data(),
                   static_cast<int>(name.size()),
                   name.data());
 #else

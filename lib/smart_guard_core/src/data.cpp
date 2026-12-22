@@ -1,6 +1,9 @@
+#include <algorithm>
 #include <cassert>
+#include <cstdio>
 #include <cstddef>
 #include <data.hpp>
+#include <cctype>
 #include <cmath>
 #include <format>
 #include <iterator>
@@ -50,22 +53,32 @@ std::vector<PacketData> PacketData::parse_csv(std::istream& input_stream)
     tokens.reserve(EXPECTED_TOKEN_COUNT);
     for(;;)
     {
-        bool done {!input_stream};
-        char c;
-        if(!done)
-        {
-            input_stream >> c;
-        }
+        // NOTE: get() instead of >>, which would skip the newlines separating the rows
+        char c {};
+        const bool done {!input_stream.get(c)};
         if(done || c == '\n')
         {
+            // Older datasets are missing columns, so fill in defaults for backwards compatability:
+            // - 7 columns: no events nor delta-time (2024 dataset with embedded firmware log lines)
+            // - 12 columns: no delta-time (2024 dataset)
+            if(tokens.size() == 7)
+            {
+                tokens.insert(tokens.end(), 5, "0");
+            }
+            if(tokens.size() == 12)
+            {
+                // Legacy delta-time (50 Hz, in microseconds)
+                tokens.insert(tokens.begin(), "20000");
+            }
+
+            // Skip any other line, e.g. "Event: IMPACT  mag=2.84" logged by the firmware
+            if(tokens.size() != EXPECTED_TOKEN_COUNT)
+            {
+                tokens.clear();
+            }
+
             if(!tokens.empty())
             {
-                // Use legacy delta-time if missing for backwards compatability
-                if(tokens.size() == 12)
-                {
-                    tokens.insert(tokens.begin(), "0.02");
-                }
-                assert(tokens.size() == 13);
 
                 auto token_iter {tokens.begin()};
                 auto token_end {tokens.end()};
@@ -121,6 +134,10 @@ std::vector<PacketData> PacketData::parse_csv(std::istream& input_stream)
                 break;
             }
         }
+        else if(std::isspace(static_cast<unsigned char>(c)))
+        {
+            // Ignore other whitespace, e.g. '\r' of CRLF line endings
+        }
         else if(c == ',')
         {
             tokens.push_back(std::string());
@@ -139,16 +156,17 @@ std::vector<PacketData> PacketData::parse_csv(std::istream& input_stream)
 
 std::string PacketData::format_json() const
 {
-    std::array<char, 256> buffer{};
+    // Large enough for the worst case (every float at its widest), so the JSON is never truncated
+    std::array<char, 512> buffer{};
 
     const auto& [ax_g, ay_g, az_g] = this->sensor_data.imu.accel;
     const auto& [gx, gy, gz]       = this->sensor_data.imu.gyro;
 
-    std::snprintf(
+    const int length {std::snprintf(
         buffer.data(),
         buffer.size(),
         "{"
-            "\"delta_time\": %li"
+            "\"delta_time\":%lld,"
             "\"imu\":{"
                 "\"accel\":[%.3f,%.3f,%.3f],"
                 "\"gyro\":[%.3f,%.3f,%.3f]"
@@ -169,19 +187,23 @@ std::string PacketData::format_json() const
                 "\"fall_detected\":%d"
             "}"
         "}",
-        this->delta_time.count(),
-        ax_g, ay_g, az_g,
-        gx, gy, gz,
-        this->direction.pitch,
-        this->direction.roll,
-        this->direction_filtered.pitch,
-        this->direction_filtered.roll,
-        this->free_fall_event,
-        this->impact_event,
-        this->tilt_change_event,
-        this->in_post_fall_monitor,
-        this->fall_detected
-    );
+        static_cast<long long>(this->delta_time.count()),
+        static_cast<double>(ax_g), static_cast<double>(ay_g), static_cast<double>(az_g),
+        static_cast<double>(gx), static_cast<double>(gy), static_cast<double>(gz),
+        static_cast<double>(this->direction.pitch),
+        static_cast<double>(this->direction.roll),
+        static_cast<double>(this->direction_filtered.pitch),
+        static_cast<double>(this->direction_filtered.roll),
+        static_cast<int>(this->free_fall_event),
+        static_cast<int>(this->impact_event),
+        static_cast<int>(this->tilt_change_event),
+        static_cast<int>(this->in_post_fall_monitor),
+        static_cast<int>(this->fall_detected)
+    )};
 
-    return std::string(buffer.data());
+    if(length <= 0)
+    {
+        return std::string();
+    }
+    return std::string(buffer.data(), std::min<std::size_t>(static_cast<std::size_t>(length), buffer.size() - 1));
 }

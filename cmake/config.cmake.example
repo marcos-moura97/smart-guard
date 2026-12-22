@@ -5,8 +5,12 @@ set(PICO_BOARD pico2_w CACHE INTERNAL "")
 set(WIFI_SSID        "")
 set(WIFI_PASSWORD    "")
 
-# MQTT
+# MQTT: address of the PC running the broker (and HMI)
 set(MQTT_SERVER      "")
-set(MQTT_PORT_        0)
+set(MQTT_PORT_        1883)
 set(MQTT_USERNAME    "")
 set(MQTT_PASSWORD    "")
+
+# Pins
+# set(SMARTGUARD_I2C_SDA_PIN      4)
+# set(SMARTGUARD_I2C_SCL_PIN      5)

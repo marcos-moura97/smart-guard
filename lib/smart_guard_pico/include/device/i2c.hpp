@@ -33,18 +33,21 @@ private:
 public:
     I2c(void);
 
-    template<typename T>
-    void write_blocking(addr_t addr, const T& src, bool nostop) const;
+    bool recover_bus(void) const;
+    static constexpr uint TIMEOUT_US {10 * 1000};
 
     template<typename T>
-    void read_blocking(addr_t addr, T& dst, bool nostop) const;
+    bool write_blocking(addr_t addr, const T& src, bool nostop) const;
+
+    template<typename T>
+    bool read_blocking(addr_t addr, T& dst, bool nostop) const;
 };
 
 #if defined(i2c_default) && defined(PICO_DEFAULT_I2C_SDA_PIN) && defined(PICO_DEFAULT_I2C_SCL_PIN)
 template<uint BAUD_RATE>
 using I2cDefault = I2c<i2c_default, PICO_DEFAULT_I2C_SDA_PIN, PICO_DEFAULT_I2C_SCL_PIN, BAUD_RATE>;
-#elif
-#warning i2c/mpu6050_i2c example requires a board with I2C pins
+#else
+#error The MPU-6050 driver requires a board with default I2C pins
 #endif
 
 #include <device/i2c.tpp>

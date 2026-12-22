@@ -27,6 +27,8 @@ macro(new_exe EXE_NAME SOURCE_DIR INCLUDE_DIR ENTRY_POINT)
             ${SOURCE_DIR}/*.c
             ${SOURCE_DIR}/*.cpp
     )
+    # The CNN-BiLSTM model runs on the server side, it doesn't fit in the Pico's RAM
+    list(FILTER SOURCES EXCLUDE REGEX "fall_detection_model\\.cpp$")
     add_executable(${EXE_NAME}
         ${SOURCES}
         ${ENTRY_POINT}

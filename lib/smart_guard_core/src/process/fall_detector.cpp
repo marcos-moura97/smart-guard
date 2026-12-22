@@ -265,32 +265,39 @@ PacketData process::FallDetector::collect(const SensorData& sensor_data, duratio
 // Applies a kalman filter to the pitch and roll
 Direction process::FallDetector::filter_direction(Direction direction, const ImuData& imu_data, duration_t dt)
 {
-    static constexpr double KALMAN_TORQUE_SCALING {131.0}; // What does this number correspond to?
+    static constexpr double DEG_PER_RAD {180.0 / std::numbers::pi};
 
     // Set initial value to avoid transient
     if(!this->_is_kalman_calibrated) {
         this->_kalman_roll.setAngle(static_cast<double>(direction.roll));
         this->_kalman_pitch.setAngle(static_cast<double>(direction.pitch));
+        this->_kalman_roll_angle = static_cast<double>(direction.roll);
         this->_is_kalman_calibrated = true;
+    }
+
+    // atan2 wraps between -180 and 180 deg: restart the estimate instead of sweeping through the whole circle
+    if(std::abs(static_cast<double>(direction.roll) - this->_kalman_roll_angle) > 180.0)
+    {
+        this->_kalman_roll.setAngle(static_cast<double>(direction.roll));
     }
 
     const auto [gx, gy, gz] = imu_data.gyro;
 
     /*const*/ double dt_seconds {std::chrono::duration_cast<std::chrono::duration<double>>(dt).count()};
 
-    // NOTE: I assume this helps with floating-point overflow/underflow, but wouldn't a std::clamp make more sense? Keeping it as is for now.
     if (dt_seconds <= 0.0 || dt_seconds > 0.1) dt_seconds = 0.02;
 
     direction.pitch = static_cast<float>(this->_kalman_pitch.getAngle(
         static_cast<double>(direction.pitch),
-        static_cast<double>(gy)*KALMAN_TORQUE_SCALING,
+        static_cast<double>(gy)*DEG_PER_RAD,
         dt_seconds
     ));
-    direction.roll = static_cast<float>(this->_kalman_roll.getAngle(
+    this->_kalman_roll_angle = this->_kalman_roll.getAngle(
         static_cast<double>(direction.roll),
-        static_cast<double>(gx)*KALMAN_TORQUE_SCALING,
+        static_cast<double>(gx)*DEG_PER_RAD,
         dt_seconds
-    ));
+    );
+    direction.roll = static_cast<float>(this->_kalman_roll_angle);
 
     return direction;
 }
