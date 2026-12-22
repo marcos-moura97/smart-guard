@@ -7,6 +7,7 @@
 #include <data.hpp>
 #include <array>
 #include <chrono>
+#include <memory>
 #include <optional>
 #include <dsp/fir_filter.hpp>
 #include <dsp/kalman.hpp>
@@ -25,6 +26,8 @@ namespace process
         static constexpr microseconds_t FREE_FALL_TRIGGER_TIME {200*1000};
         static constexpr microseconds_t POST_FALL_TRIGGER_TIME {3000*1000};
         static constexpr microseconds_t TILT_WINDOW_TIME {500*1000};
+        // Free-fall and impact events expire if post-fall monitoring doesn't follow within this time
+        static constexpr microseconds_t EVENT_TIMEOUT_TIME {2000*1000};
         static constexpr std::array<float, 2> FILTER_COEFFS {0.999f, 0.001f}; // These are just a guess, and need to adjusted better
 
         // State pertaining to fall detection events (flags and timestamps)
@@ -89,6 +92,7 @@ namespace process
         Kalman _kalman_pitch {};
         Kalman _kalman_roll {};
         bool _is_kalman_calibrated {false};
+        double _kalman_roll_angle {0.0};
 
     public:
         //FallDetector(void) = delete;

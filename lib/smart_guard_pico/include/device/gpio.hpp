@@ -11,6 +11,16 @@
 #include <boards/pico2.h>
 #endif
 
+#ifndef SMARTGUARD_LED_PIN
+#define SMARTGUARD_LED_PIN 16
+#endif
+#ifndef SMARTGUARD_LEGACY_LED_PIN
+#define SMARTGUARD_LEGACY_LED_PIN 19
+#endif
+#ifndef SMARTGUARD_BUTTON_PIN
+#define SMARTGUARD_BUTTON_PIN 9
+#endif
+
 template<uint PIN>
 class Gpio
 {
@@ -47,18 +57,27 @@ class GpioIn : public Gpio<PIN>, public Input<bool>
 public:
     GpioIn(void);
 
-    virtual bool read(void) const override;
+    virtual bool read(void) override;
 };
 
-using BuiltinLed = GpioOut<
 #ifdef PICO_BOARD_PICO2_W
-    CYW43_WL_GPIO_LED_PIN
-#else
-    PICO_DEFAULT_LED_PIN
-#endif
->;
+class CywLed final : public Output<bool>
+{
+private:
+    bool _on = false;
 
-using GpioEmergencyLed = GpioOut<19>;
-using GpioButton = GpioIn<9, GpioInMode::PullUp>;
+public:
+    CywLed(bool on = false);
+
+    virtual void write(bool on) override;
+    void toggle(void);
+};
+using BuiltinLed = CywLed;
+#else
+using BuiltinLed = GpioOut<PICO_DEFAULT_LED_PIN>;
+#endif
+
+using GpioEmergencyLed = GpioOut<SMARTGUARD_LED_PIN>;
+using GpioButton = GpioIn<SMARTGUARD_BUTTON_PIN, GpioInMode::PullUp>;
 
 #include <device/gpio.tpp>

@@ -13,19 +13,48 @@ Mpu6050::Mpu6050(std::shared_ptr<i2c_t> i2c, std::uint8_t addr, AccelRange accel
     _i2c(std::move(i2c)),
     _addr(addr),
     _accel_sensitivity(0.0),
-    _gyro_sensitivity(0.0)
+    _gyro_sensitivity(0.0),
+    _accel_range(accel_range),
+    _gyro_range(gyro_range)
 {
+    // Ranges are stored first so the conversion is valid even if the sensor is missing at boot
+    this->_accel_sensitivity = this->accel_sensitivity(accel_range);
+    this->_gyro_sensitivity = this->gyro_sensitivity(gyro_range);
+
+    this->_is_ok = this->recover();
+    if(this->_is_ok)
+    {
+        std::printf("MPU-6050: found at 0x%02x (WHO_AM_I=0x%02x, I2C %u kHz)\n", this->_addr, this->device_id(), BAUD_RATE / 1000);
+    }
+    else
+    {
+        std::printf("MPU-6050: no answer at 0x%02x or 0x%02x, check the I2C wiring (SDA=GP%d, SCL=GP%d)\n",
+            DEFAULT_SLAVE_ADDRESS, ALTERNATE_SLAVE_ADDRESS, PICO_DEFAULT_I2C_SDA_PIN, PICO_DEFAULT_I2C_SCL_PIN);
+    }
+}
+
+bool Mpu6050::configure(AccelRange accel_range, GyroRange gyro_range)
+{
+    if(!this->_i2c)
+    {
+        return false;
+    }
+    this->_i2c->recover_bus();
+    if(!this->is_connected())
+    {
+        return false;
+    }
     this->reset();
     this->set_accel_range(accel_range);
     this->set_gyro_range(gyro_range);
     this->set_accel_hpf(AccelHpf::Reset);
+    return true;
 }
 
 ImuDataRaw Mpu6050::read_raw(void)
 {
     if(!this->_i2c)
     {
-        std::printf("Warning: no I2C interface attached.\n");
         // Return all zeroes if no i2c interface exists
         return ImuDataRaw {
             .accel = {0, 0, 0},
@@ -33,52 +62,40 @@ ImuDataRaw Mpu6050::read_raw(void)
             .temp = 0
         };
     }
-    if(!this->is_connected())
-    {
-        std::printf("Warning: not connected!\n");
-        /*return ImuDataRaw {
-            .accel = {0, 0, 0},
-            .gyro = {0, 0 , 0},
-            .temp = 0
-        };*/
-    }
 
-    std::printf("Info: measuring...\n");
-
-    ImuDataRaw data; // Initialize with garbage, it will be overwritten
-
-    // Accel registers 0x3B..0x40 (we read 6 bytes)
+    // One burst read of ACCEL_XOUT_H (0x3B) .. GYRO_ZOUT_L (0x48), so the accelerometer, temperature and
+    // gyroscope values all belong to the same sample. Registers are big endian.
     static constexpr std::uint8_t REG_ACCEL {0x3B};
-    this->_i2c->write_blocking(this->_addr, REG_ACCEL, true);
-    this->_i2c->read_blocking(this->_addr, data.accel, false);
-    for(std::int16_t& a : data.accel)
+    std::array<std::int16_t, 7> burst {};
+    const bool ok {
+        this->_i2c->write_blocking(this->_addr, REG_ACCEL, true)
+        && this->_i2c->read_blocking(this->_addr, burst, false)
+    };
+
+    if(!ok)
     {
-        this->swap_msb_lsb(a);
+        ++this->_read_errors;
+        if(this->_is_ok)
+        {
+            std::printf("MPU-6050: read failed\n");
+            this->_is_ok = false;
+        }
+        return this->_last_raw;
     }
 
-    // Gyro registers 0x43..0x48
-    static constexpr std::uint8_t REG_GYRO {0x43};
-    this->_i2c->write_blocking(this->_addr, REG_GYRO, true);
-    this->_i2c->read_blocking(this->_addr, data.gyro, false);
-    for(std::int16_t& g : data.gyro)
+    for(std::int16_t& x : burst)
     {
-        this->swap_msb_lsb(g);
+        this->swap_msb_lsb(x);
     }
 
-    // Temp registers 0x41..0x42
-    static constexpr std::uint8_t REG_TEMP {0x41};
-    this->_i2c->write_blocking(this->_addr, REG_TEMP, true);
-    this->_i2c->read_blocking(this->_addr, data.temp, false);
-    this->swap_msb_lsb(data.temp);
-    
-    // In case of mismatched endianness, a simple reinterpret cast is not sufficient
-    if constexpr (std::endian::native == std::endian::big)
-    {
-        // TODO: handle wrong endian (all bits need to be reversed!)
-        panic("MPU6050 support for big endian systems is not implemented");
-    }
-    
-    return data;
+    this->_read_errors = 0;
+    this->_is_ok = true;
+    this->_last_raw = ImuDataRaw {
+        .accel = {burst[0], burst[1], burst[2]},
+        .gyro = {burst[4], burst[5], burst[6]},
+        .temp = burst[3]
+    };
+    return this->_last_raw;
 }
 
 ImuData Mpu6050::read(void)
@@ -191,9 +208,6 @@ std::array<float, 3> Mpu6050::accel_from_raw(std::span<std::int16_t, 3> accel_ra
 
 std::array<float, 3> Mpu6050::gyro_from_raw(std::span<std::int16_t, 3> gyro_raw) const
 {
-    // TODO: I assume this is the right constant. Maybe double check
-    static constexpr float SENSORS_DPS_TO_RADS = 0.017453293F;
-
     std::array<float, 3> gyro;
     
     for(std::size_t i {0}; i < 3; ++i)
@@ -220,7 +234,8 @@ void Mpu6050::reset() const
     // Resets
     static constexpr std::array<std::uint8_t, 2> RESET {0x6B, 0x80};
     this->_i2c->write_blocking(this->_addr, RESET, false);
-    sleep_ms(1000);
+    // The datasheet asks for 100 ms after a device reset
+    sleep_ms(100);
 
     // Configures internal clock
     static constexpr std::array<std::uint8_t, 2> RUN_INTERNAL_CLOCK {0x6B, 0x00};
@@ -237,8 +252,46 @@ std::uint8_t Mpu6050::device_id(void) const
 }
 bool Mpu6050::is_connected(void) const
 {
-    std::uint8_t device_id {this->device_id()};
-    return device_id == DEFAULT_SLAVE_ADDRESS;
+    static constexpr std::uint8_t WHOAMI {0x75};
+    std::uint8_t device_id {0};
+    if(!this->_i2c->write_blocking(this->_addr, WHOAMI, true)
+        || !this->_i2c->read_blocking(this->_addr, device_id, false))
+    {
+        return false;
+    }
+    // WHO_AM_I is 0x68 on a genuine MPU-6050, but compatible clones report other values (0x70, 0x72, 0x98...).
+    // Any answer means a device is there.
+    return true;
+}
+
+bool Mpu6050::is_ok(void) const
+{
+    return this->_is_ok;
+}
+
+bool Mpu6050::recover(void)
+{
+    if(this->_is_ok)
+    {
+        return true;
+    }
+    for(const std::uint8_t addr : {this->_addr, DEFAULT_SLAVE_ADDRESS, ALTERNATE_SLAVE_ADDRESS})
+    {
+        this->_addr = addr;
+        if(this->configure(this->_accel_range, this->_gyro_range))
+        {
+            this->_is_ok = true;
+            this->_read_errors = 0;
+            return true;
+        }
+    }
+    this->_addr = DEFAULT_SLAVE_ADDRESS;
+    return false;
+}
+
+std::uint8_t Mpu6050::address(void) const
+{
+    return this->_addr;
 }
 
 void Mpu6050::swap_msb_lsb(std::int16_t& x)

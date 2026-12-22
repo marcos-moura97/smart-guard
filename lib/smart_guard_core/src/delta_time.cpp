@@ -10,7 +10,7 @@ TimePoint::TimePoint(repr_t repr) noexcept:
 TimePoint::duration_t TimePoint::duration_since(TimePoint previous_instant) const
 {
 #ifdef PICO_BOARD
-    return duration_t(absolute_time_diff_us(this->_repr, previous_instant._repr))
+    return duration_t(absolute_time_diff_us(previous_instant._repr, this->_repr));
 #else
     return std::chrono::duration_cast<duration_t>(this->_repr - previous_instant._repr);
 #endif
@@ -21,7 +21,7 @@ TimePoint TimePoint::now(void)
 #ifdef PICO_BOARD
     return TimePoint(get_absolute_time());
 #else
-    return TimePoint(std::chrono::system_clock::now());
+    return TimePoint(std::chrono::steady_clock::now());
 #endif
 }
 
@@ -31,8 +31,8 @@ DeltaTime::DeltaTime(void):
 
 }
 DeltaTime::DeltaTime(TimePoint now):
-    _delta_time(duration_t::zero()),
-    _time(std::move(now))
+    _time(std::move(now)),
+    _delta_time(duration_t::zero())
 {
 
 }

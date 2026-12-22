@@ -1,10 +1,13 @@
 #pragma once
 #include "delta_time.hpp"
+#include <atomic>
 #include <chrono>
 #include <concepts>
+#include <cstdint>
 #include <memory>
 #include <pico/time.h>
 #include <process/process.hpp>
+
 
 /**
 A hook for a hardware timer running a Process at a given regular interval using Raspbarry Pico hardware-timers.
@@ -13,6 +16,7 @@ The timer will start right away as soon as the object is initialized, and will b
 
 To stop a timer early, you can assign nullptr to it.
 */
+
 class Timer final
 {
 private:
@@ -23,6 +27,8 @@ private:
     {
         DeltaTime delta_time;
         std::unique_ptr<process::Process> process;
+        std::atomic<std::uint32_t> pending {0};
+        bool done {false};
     };
 
 public:
@@ -57,11 +63,19 @@ public:
 
     std::unique_ptr<process::Process> operator*(void) &&;
 
+    /**
+    Updates the process if a tick is due. Call it often from the main loop.
+
+    @return True if the process was updated
+    */
+    bool poll(void);
+
     microseconds_t get_delay(void) const;
     Status status(void) const;
 
 private:
-    // Provides a C ABI callback to be used with raspberry pico hardware-timers
+    void cancel(void);
+
     static bool __process_update_timer_callback(repeating_timer_t* timer);
 };
 

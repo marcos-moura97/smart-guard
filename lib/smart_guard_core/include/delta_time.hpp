@@ -2,7 +2,7 @@
 #include <chrono>
 
 #ifdef PICO_BOARD
-    #include <pico/types.h>
+    #include <pico/time.h>
 #endif
 
 class TimePoint final
@@ -15,7 +15,7 @@ private:
 #ifdef PICO_BOARD
         absolute_time_t
 #else
-        std::chrono::system_clock::time_point
+        std::chrono::steady_clock::time_point
 #endif
     ;
 

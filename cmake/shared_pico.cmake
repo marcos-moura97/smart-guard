@@ -20,11 +20,16 @@ macro(target_link_pico_libraries TARGET)
             WIFI_PASSWORD="${WIFI_PASSWORD}"
             MQTT_SERVER="${MQTT_SERVER}"
             MQTT_PORT_=${MQTT_PORT_}
-            MQTT_TLS_PORT=${MQTT_TLS_PORT}
             MQTT_USERNAME="${MQTT_USERNAME}"
             MQTT_PASSWORD="${MQTT_PASSWORD}"
         )
     endif()
+
+    foreach(PIN_VAR SMARTGUARD_LED_PIN SMARTGUARD_LEGACY_LED_PIN SMARTGUARD_BUTTON_PIN)
+        if(DEFINED ${PIN_VAR})
+            target_compile_definitions(${TARGET} PRIVATE ${PIN_VAR}=${${PIN_VAR}})
+        endif()
+    endforeach()
 
     # Add the standard library to the build
     target_link_libraries(${TARGET} PRIVATE
@@ -52,10 +57,6 @@ macro(new_pico_program EXE_NAME PICO_PROGRAM_NAME PICO_PROGRAM_VERSION)
     # enable usb output, disable uart output
     pico_enable_stdio_uart(${EXE_NAME} 0)
     pico_enable_stdio_usb(${EXE_NAME} 1)
-    target_compile_definitions(${EXE_NAME} PRIVATE
-        PICO_DEFAULT_UART_RX_PIN=16
-        PICO_DEFAULT_UART_TX_PIN=17
-    )
 
     # create map/bin/hex file etc.
     pico_add_extra_outputs(${EXE_NAME})

@@ -2,10 +2,6 @@
 #include <device/gpio.hpp>
 #include <hardware/gpio.h>
 
-#ifdef PICO_BOARD_PICO2_W
-#include <pico/cyw43_arch.h>
-#endif
-
 template<uint PIN>
 Gpio<PIN>::Gpio(void)
 {
@@ -31,6 +27,7 @@ GpioOut<PIN>::GpioOut(bool on):
     Gpio<PIN>(),
     _on(on)
 {
+    gpio_put(PIN, on);
     gpio_set_dir(PIN, GPIO_OUT);
 }
 
@@ -38,11 +35,7 @@ template<uint PIN>
 void GpioOut<PIN>::write(bool on)
 {
     this->_on = on;
-    #ifdef PICO_BOARD_PICO2_W
-        cyw43_arch_gpio_put(PIN, on);
-    #else
-        gpio_put(PIN, on);
-    #endif
+    gpio_put(PIN, on);
 }
 template<uint PIN>
 void GpioOut<PIN>::toggle(void)
@@ -71,7 +64,7 @@ GpioIn<PIN, MODE>::GpioIn(void):
 }
 
 template<uint PIN, GpioInMode MODE>
-bool GpioIn<PIN, MODE>::read(void) const
+bool GpioIn<PIN, MODE>::read(void)
 {
     return gpio_get(PIN);
 }

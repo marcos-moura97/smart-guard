@@ -1,17 +1,23 @@
 #pragma once
 #include <cstdint>
+
+#ifndef SMARTGUARD_I2C_BAUD
+#define SMARTGUARD_I2C_BAUD (100 * 1000)
+#endif
 #include <device/input.hpp>
 #include <device/i2c.hpp>
 #include <data.hpp>
 #include <array>
 #include <memory>
 #include <numbers>
+#include <span>
 
 class Mpu6050 final : public Input<ImuData>
 {
 public:
     static constexpr std::uint8_t DEFAULT_SLAVE_ADDRESS {0x68};
-    static constexpr uint BAUD_RATE {400 * 1000};
+    static constexpr std::uint8_t ALTERNATE_SLAVE_ADDRESS {0x69};
+    static constexpr uint BAUD_RATE {SMARTGUARD_I2C_BAUD};
 
     using i2c_t = I2cDefault<BAUD_RATE>;
 
@@ -61,6 +67,14 @@ private:
     std::uint8_t _addr;
     float _accel_sensitivity;
     float _gyro_sensitivity;
+    AccelRange _accel_range;
+    GyroRange _gyro_range;
+
+    // Last sample read successfully, returned again while the bus fails
+    ImuDataRaw _last_raw {};
+    // Consecutive failed reads, used to re-initialize the sensor after it is (re)connected
+    std::uint32_t _read_errors {0};
+    bool _is_ok {false};
     
 public:
     Mpu6050(
@@ -92,11 +106,23 @@ public:
     */
     std::uint8_t device_id(void) const;
     /**
-    * Tests if connection has been successful
-    *
-    * NOTE: currently not working
+    * Tests if the device answers on the bus with the WHO_AM_I value of an MPU-6050
     */
     bool is_connected(void) const;
+
+    /**
+    * Whether the last read from the sensor succeeded
+    */
+    bool is_ok(void) const;
+
+    /**
+    * Tries to find and configure the sensor again (at both possible addresses) if it is not responding.
+    *
+    * @return True if the sensor is responding
+    */
+    bool recover(void);
+
+    std::uint8_t address(void) const;
     
 private:
     /// Acceleration from PCM to g
@@ -108,6 +134,8 @@ private:
     // Note: unused as of writing. Therefore the scaling is just a placeholder.
     float temp_from_raw(std::int16_t temp_raw) const;
 
+    /// Resets and wakes up the sensor and applies the measurement ranges. Returns true if the device acknowledged.
+    bool configure(AccelRange accel_range, GyroRange gyro_range);
     void reset() const;
 
     static void swap_msb_lsb(std::int16_t& x);

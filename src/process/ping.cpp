@@ -5,7 +5,7 @@
 process::Ping::Ping(std::function<void()> on_update): 
     _on_update(std::move(on_update))
 {
-    std::printf("Ping process started!");
+    std::printf("Ping process started!\n");
 }
 
 process::Update process::Ping::update(duration_t dt)

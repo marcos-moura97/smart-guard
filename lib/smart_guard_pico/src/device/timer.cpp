@@ -18,25 +18,38 @@ Timer::Timer(Timer&& timer) noexcept:
 }
 
 Timer::Timer(std::unique_ptr<process::Process>&& process, microseconds_t delay):
-    _timer_data(process ? std::make_unique<TimerData>(TimerData {
-        .delta_time {},
-        .process {std::move(process)}
-    }) : nullptr),
-    _timer(this->_timer_data ? std::make_unique<repeating_timer_t>(repeating_timer_t(0)) : nullptr)
+    _timer_data(nullptr),
+    _timer(nullptr)
 {
-    if(this->_timer_data && this->_timer_data->process)
+    if(!process)
     {
-        assert(this->_timer);
-        add_repeating_timer_us(
-            delay.count(), // should convert into microseconds
-            Timer::__process_update_timer_callback,
-            this->_timer_data.get(),
-            this->_timer.get()
-        );
+        return;
+    }
+
+    this->_timer_data = std::make_unique<TimerData>();
+    this->_timer_data->process = std::move(process);
+    this->_timer = std::make_unique<repeating_timer_t>();
+
+    // Negative delay: the period is measured between the starts of the callbacks, so the rate doesn't drift
+    const bool ok {add_repeating_timer_us(
+        -static_cast<std::int64_t>(delay.count()),
+        Timer::__process_update_timer_callback,
+        this->_timer_data.get(),
+        this->_timer.get()
+    )};
+    if(!ok)
+    {
+        // No alarm slot available
+        this->_timer = nullptr;
     }
 }
 
 Timer::~Timer(void) noexcept
+{
+    this->cancel();
+}
+
+void Timer::cancel(void)
 {
     if(this->_timer)
     {
@@ -47,23 +60,15 @@ Timer::~Timer(void) noexcept
 
 Timer& Timer::operator=(std::nullptr_t)
 {
-    if(this->_timer)
-    {
-        cancel_repeating_timer(this->_timer.get());
-        this->_timer = nullptr;
-    }
-
+    this->cancel();
     return *this;
 }
 Timer& Timer::operator=(Timer&& timer)
 {
-    if(this->_timer)
-    {
-        cancel_repeating_timer(this->_timer.get());
-    }
+    this->cancel();
     this->_timer_data = std::move(timer._timer_data);
     this->_timer = std::move(timer._timer);
-    assert(!timer._process);
+    assert(!timer._timer_data);
     assert(!timer._timer);
 
     return *this;
@@ -71,19 +76,41 @@ Timer& Timer::operator=(Timer&& timer)
 
 std::unique_ptr<process::Process> Timer::operator*(void) &&
 {
-    if(this->_timer)
+    this->cancel();
+    if(!this->_timer_data)
     {
-        cancel_repeating_timer(this->_timer.get());
-        this->_timer = nullptr;
+        return nullptr;
     }
 
     std::unique_ptr<process::Process> process {std::move(this->_timer_data->process)};
-    assert(!this->_timer_data->process);
     this->_timer_data = nullptr;
-    assert(!this->_timer_data);
-    assert(!this->_timer);
     
     return process;
+}
+
+bool Timer::poll(void)
+{
+    if(!this->_timer || !this->_timer_data || this->_timer_data->done)
+    {
+        return false;
+    }
+
+    TimerData& timer_data {*this->_timer_data};
+    if(timer_data.pending.exchange(0) == 0)
+    {
+        return false;
+    }
+
+    // Delta-time since the previous update (or since the timer was started)
+    timer_data.delta_time.tick();
+    const process::Update result {timer_data.process->update(timer_data.delta_time.dt())};
+
+    if(result == process::Update::done)
+    {
+        timer_data.done = true;
+        this->cancel();
+    }
+    return true;
 }
 
 Timer::microseconds_t Timer::get_delay(void) const
@@ -92,16 +119,17 @@ Timer::microseconds_t Timer::get_delay(void) const
     {
         return microseconds_t::zero();
     }
-    return microseconds_t(this->_timer->delay_us);
+    const std::int64_t delay_us {this->_timer->delay_us};
+    return microseconds_t(static_cast<std::uint64_t>(delay_us < 0 ? -delay_us : delay_us));
 }
 Timer::Status Timer::status(void) const
 {
+    if(this->_timer_data && this->_timer_data->done)
+    {
+        return Status::done;
+    }
     if(this->_timer)
     {
-        if(this->_timer->alarm_id == 0)
-        {
-            return Status::done;
-        }
         return Status::running;
     }
     return Status::stopped;
@@ -109,30 +137,11 @@ Timer::Status Timer::status(void) const
 
 bool Timer::__process_update_timer_callback(repeating_timer_t* timer)
 {
-    // WARNING: There could be nullpointer exceptions happening here, but i want to test nullability first by using assertions.
-    // Getting the behaviour of the destructor right could need a bit of trial and error (with my limited knowledge)
-    // Update: this seems to work fine. No problems yet! :)
+    // Interrupt context: only mark the tick as due, `poll()` runs the process
     assert(timer);
     assert(timer->user_data);
 
-    void* timer_data_untyped {timer->user_data};
-    TimerData* timer_data {static_cast<TimerData*>(timer_data_untyped)};
-    process::Process& process {*timer_data->process};
-    DeltaTime& delta_time {timer_data->delta_time};
-
-    process::Update result {process.update(delta_time.dt())};
-    delta_time.tick();
-    
-    switch(result)
-    {
-        case process::Update::done:
-        {
-            return false;
-        }
-        case process::Update::pending:
-        {
-            return true;
-        }
-    }
-    return false;
+    TimerData* timer_data {static_cast<TimerData*>(timer->user_data)};
+    timer_data->pending.fetch_add(1);
+    return true;
 }

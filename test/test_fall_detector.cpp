@@ -13,20 +13,11 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <sstream>
-#include <string>
 #include <vector>
 
 namespace test_fall_detector
 {
     using duration_t = process::FallDetector::duration_t;
-
-    /// One recorded IMU sample, fed into the fall detector as a single update
-    struct Sample final
-    {
-        duration_t delta_time;
-        ImuData imu;
-    };
 
     /// What the fall detector reported over a whole recording
     struct Summary final
@@ -51,9 +42,10 @@ namespace test_fall_detector
     class TestCase final
     {
     private:
-        using log_t = std::vector<Sample>;
+        // Only the delta-time and IMU data of each recorded packet are fed into the fall detector
+        using log_t = std::vector<PacketData>;
 
-        // Rate of the 2024 dataset, which has no delta-time column
+        // Sampling rate of synthetic recordings, the same 50 Hz as the 2024 dataset
         static constexpr duration_t LEGACY_DELTA_TIME {std::chrono::milliseconds(20)};
 
         log_t _log;
@@ -74,14 +66,7 @@ namespace test_fall_detector
         ) const;
 
         /**
-        Loads a recording from the case data directory.
-
-        Supported row layouts:
-        - 7 columns: ax, ay, az, pitch, roll, pitch_filtered, roll_filtered
-        - 12 columns: the above, followed by the five event flags
-        - 13 columns: delta-time (µs), followed by the 12 columns above
-
-        Any other line (e.g. "Event: IMPACT" log lines from the firmware) is skipped.
+        Loads a recording from the case data directory, in any layout supported by `PacketData::parse_csv`.
         */
         static TestCase from_csv(const std::filesystem::path& csv_filename);
 
@@ -90,7 +75,6 @@ namespace test_fall_detector
 
     private:
         static std::filesystem::path case_data_directory(void);
-        static std::optional<Sample> parse_row(const std::string& line);
     };
 
     /// Daily activity: the detector must never raise an alarm
@@ -217,7 +201,7 @@ TEST(FallDetector, TestCaseRunning)
 /**
 Jumping test case.
 
-Movement produces free falls, impacts and brief posture changes, which may start post-fall monitoring
+Take-off and landing produce free falls, impacts and brief posture changes, which may start post-fall monitoring
 (the original firmware did too). The wearer stays upright though, so the evaluation must reject it and no fall must be reported.
 */
 TEST(FallDetector, TestCaseJumping)
@@ -388,13 +372,22 @@ test_fall_detector::TestCase& test_fall_detector::TestCase::hold(std::array<floa
 {
     for(duration_t elapsed {duration_t::zero()}; elapsed < time; elapsed += LEGACY_DELTA_TIME)
     {
-        this->_log.push_back(Sample {
+        this->_log.push_back(PacketData {
             .delta_time {LEGACY_DELTA_TIME},
-            .imu {
-                .accel {accel},
-                .gyro {0.0f, 0.0f, 0.0f},
-                .temp = 0.0f
-            }
+            .sensor_data {
+                .imu {
+                    .accel {accel},
+                    .gyro {0.0f, 0.0f, 0.0f},
+                    .temp = 0.0f
+                }
+            },
+            .direction {},
+            .direction_filtered {},
+            .free_fall_event = false,
+            .impact_event = false,
+            .tilt_change_event = false,
+            .in_post_fall_monitor = false,
+            .fall_detected = false
         });
     }
     return *this;
@@ -412,70 +405,13 @@ std::filesystem::path test_fall_detector::TestCase::case_data_directory(void)
     return std::filesystem::path(__FILE__).parent_path() / "data" / "cases";
 }
 
-std::optional<test_fall_detector::Sample> test_fall_detector::TestCase::parse_row(const std::string& line)
-{
-    std::vector<float> values;
-    std::stringstream line_ss {line};
-    std::string token;
-    while(std::getline(line_ss, token, ','))
-    {
-        try
-        {
-            std::size_t parsed_length {0};
-            values.push_back(std::stof(token, &parsed_length));
-            if(parsed_length != token.size())
-            {
-                return std::nullopt;
-            }
-        }
-        catch(const std::logic_error&)
-        {
-            // Not a number, so not a data row
-            return std::nullopt;
-        }
-    }
-
-    duration_t delta_time {LEGACY_DELTA_TIME};
-    auto accel {values.begin()};
-    switch(values.size())
-    {
-        case 7:
-        case 12:
-            break;
-        case 13:
-            delta_time = duration_t(static_cast<duration_t::rep>(values.front()));
-            ++accel;
-            break;
-        default:
-            return std::nullopt;
-    }
-
-    return Sample {
-        .delta_time {delta_time},
-        .imu {
-            .accel {accel[0], accel[1], accel[2]},
-            // The recordings don't contain gyroscope data
-            .gyro {0.0f, 0.0f, 0.0f},
-            .temp = 0.0f
-        }
-    };
-}
-
 test_fall_detector::TestCase test_fall_detector::TestCase::from_csv(const std::filesystem::path& csv_filename)
 {
     const std::filesystem::path csv_path {case_data_directory() / csv_filename};
     std::ifstream file {csv_path};
     CHECK_TEXT(file.is_open(), csv_path.c_str());
 
-    log_t log;
-    std::string line;
-    while(std::getline(file, line))
-    {
-        if(auto sample {parse_row(line)})
-        {
-            log.push_back(*sample);
-        }
-    }
+    log_t log {PacketData::parse_csv(file)};
     CHECK_TEXT(!log.empty(), csv_path.c_str());
 
     return TestCase(std::move(log));
@@ -506,7 +442,7 @@ test_fall_detector::Summary test_fall_detector::TestCase::run(
             [this, &index]()
             {
                 CHECK_TRUE(index < this->_log.size());
-                return this->_log[index].imu;
+                return this->_log[index].sensor_data.imu;
             }
         ),
         std::make_shared<SendFn<PacketData>>(

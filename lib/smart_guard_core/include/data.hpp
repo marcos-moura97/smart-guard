@@ -2,7 +2,9 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <istream>
 #include <string>
+#include <vector>
 
 struct ImuData;
 
@@ -56,5 +58,13 @@ struct PacketData final
     std::string format_csv(void) const;
     std::string format_json(void) const;
 
+    /**
+    Parses rows in the format of `format_csv`, or of the older datasets:
+    - 13 columns: as written by `format_csv`
+    - 12 columns: without delta-time, which defaults to 50 Hz
+    - 7 columns: without delta-time and events, which default to false
+
+    Lines with any other number of columns (e.g. firmware log lines) are skipped.
+    */
     static std::vector<PacketData> parse_csv(std::istream& input_stream);
 };
